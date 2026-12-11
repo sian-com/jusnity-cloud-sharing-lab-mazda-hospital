@@ -1,0 +1,49 @@
+name: jusnity-lab-d115-main
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: lab_vault
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: demo_pg_root_pass_change_me
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_vault"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build: ./app
+    environment:
+      DATABASE_URL: postgresql://vault_app:vault_app_demo_pass@db:5432/lab_vault
+      # 新しく保存したファイルの共有範囲の既定値
+      DEFAULT_SHARE_SCOPE: anyone_with_link
+    depends_on:
+      db:
+        condition: service_healthy
+    expose:
+      - "8000"
+    networks:
+      - frontend
+      - backend
+
+  gateway:
+    image: nginx:1.27-alpine
+    volumes:
+      - ./gateway/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - api
+    ports:
+      - "127.0.0.1:${LAB_PORT:-22320}:8080"
+    networks:
+      - frontend
+
+networks:
+  frontend:
+  backend:
+    internal: true
