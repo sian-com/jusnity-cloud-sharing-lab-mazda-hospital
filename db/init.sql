@@ -72,9 +72,9 @@ INSERT INTO lab_users (user_id, org_id, display_name, email, role, session_tag) 
     (3, 2, '伊藤 美咲', 'misaki.ito@example.invalid',    'staff',    'tok_clinic_staff'),
     (4, 3, '渡辺 健太', 'kenta.watanabe@example.invalid','staff',    'tok_outsider');
 
--- 委託先が保管した患者管理データ（架空）。共有範囲が「リンクを知る全員」になっている
+-- 委託先が保管した患者管理データ（架空）。共有範囲は委託元の担当者だけ（named）
 INSERT INTO lab_files (file_id, org_id, owner_user_id, name, classification, share_scope, link_id, content) VALUES
-    ('vf_seed_patient', 1, 1, 'patient_list_2021Q1.csv', 'confidential', 'anyone_with_link', 'lk_seedpatient0001',
+    ('vf_seed_patient', 1, 1, 'patient_list_2021Q1.csv', 'confidential', 'named', 'lk_seedpatient0001',
      E'# 架空データ（演習用）\n患者ID,氏名（カタカナ）,撮影日,撮影種別,部位,部位数\nP-000101,ヤマダ タロウ,2021-02-05,CT,胸部,1\nP-000102,タナカ ジロウ,2021-02-18,MRI,頭部,1\nP-000103,コバヤシ ユキ,2021-03-09,RI,全身,2\n'),
     ('vf_seed_brochure', 1, 1, 'service_overview.txt', 'public', 'anyone_with_link', 'lk_seedbrochure0001',
      E'サンプル画像診断サービス 公開用の案内（架空）\n所在地：東京都サンプル区\n'),
@@ -94,5 +94,6 @@ GRANT SELECT ON lab_orgs, lab_users TO vault_app;
 GRANT SELECT, INSERT, UPDATE ON lab_files TO vault_app;
 GRANT SELECT, INSERT, DELETE ON lab_file_grants TO vault_app;
 GRANT SELECT, INSERT ON lab_notifications TO vault_app;
-GRANT SELECT, INSERT, UPDATE, DELETE ON access_logs TO vault_app;
+-- 取得の記録は追記だけ（アプリから読み替え・消去できない）
+GRANT INSERT ON access_logs TO vault_app;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO vault_app;

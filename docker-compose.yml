@@ -1,4 +1,4 @@
-name: jusnity-lab-d115-main
+name: jusnity-lab-d115-solution
 
 services:
   db:
@@ -21,8 +21,6 @@ services:
     build: ./app
     environment:
       DATABASE_URL: postgresql://vault_app:vault_app_demo_pass@db:5432/lab_vault
-      # 新しく保存したファイルの共有範囲の既定値
-      DEFAULT_SHARE_SCOPE: anyone_with_link
     depends_on:
       db:
         condition: service_healthy
