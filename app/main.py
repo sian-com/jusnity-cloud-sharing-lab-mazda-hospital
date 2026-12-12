@@ -1,7 +1,8 @@
 """Lab File Vault（架空のファイル保管サービス）— 多層修正済みの構成（solution）。
 
 1. 共有リンク（構成）層：既定の共有範囲は private。機密区分は anyone_with_link にできず、/s/ でも返さない
-2. アクセス権限層：所有組織の利用者と共有先（lab_file_grants）だけが一覧・取得できる
+2. アクセス権限層：所有組織の利用者と共有先（lab_file_grants）だけが一覧・取得できる。
+   private は所有組織の利用者だけで、private にすると共有先も消す
 3. 通知（運用）層：共有範囲を anyone_with_link にしたとき、設定者と所有組織のセキュリティ担当へ通知する
 4. アクセス記録層：/s/ と /api/files/{id} の取得を、許可・拒否とも access_logs に記録する（中身は記録しない）
 
@@ -68,9 +69,12 @@ def external_share_allowed(classification: str, scope: str) -> bool:
 
 
 def can_read(conn, user, row) -> bool:
-    """[層2] 所有組織の利用者か、共有先として登録された利用者だけが読める。"""
+    """[層2] 所有組織の利用者か、共有先として登録された利用者だけが読める。
+    private は所有組織の利用者だけ（共有先の登録が残っていても見ない）。"""
     if user["org_id"] == row["org_id"]:
         return True
+    if row["share_scope"] == "private":
+        return False
     return conn.execute(
         "SELECT 1 FROM lab_file_grants WHERE file_id = %s AND user_id = %s", (row["file_id"], user["user_id"])
     ).fetchone() is not None
@@ -156,6 +160,9 @@ def upload(body: FileIn, authorization: Optional[str] = Header(default=None)):
             return err(422, "invalid_share_scope")
         if not external_share_allowed(body.classification, scope):
             return err(422, "external_share_not_allowed_for_confidential")
+        if scope == "private" and body.grantees:
+            # [層2] private は所有組織の利用者だけ。共有先を付けるなら named 以上を明示する
+            return err(422, "grantees_not_allowed_for_private")
         file_id = "vf_" + secrets.token_hex(6)
         link_id = "lk_" + secrets.token_hex(8)
         with conn.transaction():
@@ -178,7 +185,8 @@ def list_files(authorization: Optional[str] = Header(default=None)):
             return err(401, "authentication_required")
         rows = conn.execute(
             f"SELECT {META_COLS} FROM lab_files f WHERE f.org_id = %s "
-            "OR EXISTS (SELECT 1 FROM lab_file_grants g WHERE g.file_id = f.file_id AND g.user_id = %s) "
+            "OR (f.share_scope <> 'private' "
+            "AND EXISTS (SELECT 1 FROM lab_file_grants g WHERE g.file_id = f.file_id AND g.user_id = %s)) "
             "ORDER BY created_at, file_id",
             (user["org_id"], user["user_id"]),
         ).fetchall()
@@ -220,13 +228,18 @@ def change_share(file_id: str, body: ShareIn, authorization: Optional[str] = Hea
             return err(422, "invalid_share_scope")
         if not external_share_allowed(row["classification"], body.scope):
             return err(422, "external_share_not_allowed_for_confidential")
+        if body.scope == "private" and body.grantees:
+            return err(422, "grantees_not_allowed_for_private")
         widened = body.scope == EXTERNAL_SCOPE and row["share_scope"] != EXTERNAL_SCOPE
         with conn.transaction():
             row = conn.execute(
                 f"UPDATE lab_files SET share_scope = %s, updated_at = now() WHERE file_id = %s RETURNING {META_COLS}",
                 (body.scope, file_id),
             ).fetchone()
-            if body.grantees is not None:
+            if body.scope == "private":
+                # [層2] private に狭めたら共有先も消す（grantees を省いても権限が残らないように）
+                replace_grants(conn, file_id, [])
+            elif body.grantees is not None:
                 replace_grants(conn, file_id, body.grantees)
             if widened:
                 notify_external_share(conn, user, row)

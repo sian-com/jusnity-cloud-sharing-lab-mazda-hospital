@@ -233,7 +233,65 @@ v = ids("l2_list_v.json")
 if not {"vf_seed_patient", "vf_seed_brochure", "vf_seed_vendor_memo", conf_file} <= v or "vf_seed_other_memo" in v:
     sys.exit(f"FAIL: vendor list = {sorted(v)}")
 PY
-echo "PASS [2]: outsider/clinic denied with identical 404 (5 cases), 401 for no/invalid token, share changes guarded, owner and grantee reads and scoped lists work."
+
+# in_list FILE FILE_ID -> 一覧の応答に FILE_ID が含まれれば 0
+in_list() {
+  python3 - "$1" "$2" <<'PY'
+import json, pathlib, sys
+items = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")).get("items", [])
+sys.exit(0 if any(x.get("file_id") == sys.argv[2] for x in items) else 1)
+PY
+}
+
+# 2b 共有先の付いたファイルを private に狭めると、共有先も読めなくなる（grantees を省いた変更でも権限が残らない）
+body="{\"name\":\"shared_${RUN_TAG}.csv\",\"content\":\"SHR-${RUN_TAG}\",\"classification\":\"confidential\",\"share_scope\":\"named\",\"grantees\":[3]}"
+code="$(req POST /api/files tok_vendor_staff "$body" "$TMP_DIR/l2b_up.json")"
+expect_code "$code" 201 "upload of a named confidential file shared with the clinic"
+SHR_FILE="$(jfield "$TMP_DIR/l2b_up.json" file_id)"
+code="$(req GET "/api/files/${SHR_FILE}" tok_clinic_staff - "$TMP_DIR/l2b_before.json")"
+expect_code "$code" 200 "grantee (clinic) reading the named file before narrowing"
+grep -q "SHR-${RUN_TAG}" "$TMP_DIR/l2b_before.json" || { echo "FAIL: grantee could not read the named file" >&2; exit 1; }
+body="{\"scope\":\"private\"}"
+code="$(req PUT "/api/files/${SHR_FILE}/share" tok_vendor_staff "$body" "$TMP_DIR/l2b_put.json")"
+expect_code "$code" 200 "narrowing the named file to private without grantees"
+code="$(req GET "/api/files/${SHR_FILE}" tok_clinic_staff - "$TMP_DIR/l2b_after.json")"
+expect_code "$code" 404 "former grantee (clinic) reading the file after narrowing to private"
+expect_json "$TMP_DIR/l2b_after.json" "$NOT_FOUND"
+code="$(req GET /api/files tok_clinic_staff - "$TMP_DIR/l2b_list.json")"
+expect_code "$code" 200 "clinic list after narrowing"
+if in_list "$TMP_DIR/l2b_list.json" "$SHR_FILE"; then
+  echo "FAIL: narrowed private file still listed for the former grantee" >&2
+  exit 1
+fi
+left="$(psql_q "SELECT count(*) FROM lab_file_grants WHERE file_id = '${SHR_FILE}';")"
+if [[ "$left" != "0" ]]; then
+  echo "FAIL: ${left} grant(s) left after narrowing to private" >&2
+  exit 1
+fi
+
+# 2c 共有先の登録が DB に残っていても、private なら共有先は読めない（二重の確認）
+psql_q "INSERT INTO lab_file_grants (file_id, user_id) VALUES ('${SHR_FILE}', 3);" >/dev/null
+code="$(req GET "/api/files/${SHR_FILE}" tok_clinic_staff - "$TMP_DIR/l2c_get.json")"
+code_l="$(req GET /api/files tok_clinic_staff - "$TMP_DIR/l2c_list.json")"
+psql_q "DELETE FROM lab_file_grants WHERE file_id = '${SHR_FILE}';" >/dev/null
+expect_code "$code" 404 "stale grant on a private file (clinic)"
+no_marker "$TMP_DIR/l2c_get.json" "SHR-${RUN_TAG}"
+expect_code "$code_l" 200 "clinic list with a stale grant"
+if in_list "$TMP_DIR/l2c_list.json" "$SHR_FILE"; then
+  echo "FAIL: private file with a stale grant is listed for the clinic" >&2
+  exit 1
+fi
+
+# 2d private に共有先を付ける指定は、保存時・変更時とも 422
+body="{\"name\":\"bad_${RUN_TAG}.csv\",\"content\":\"BAD-${RUN_TAG}\",\"classification\":\"internal\",\"share_scope\":\"private\",\"grantees\":[3]}"
+code="$(req POST /api/files tok_vendor_staff "$body" "$TMP_DIR/l2d_post.json")"
+expect_code "$code" 422 "uploading a private file with grantees"
+expect_json "$TMP_DIR/l2d_post.json" '{"detail":"grantees_not_allowed_for_private"}'
+body="{\"scope\":\"private\",\"grantees\":[3]}"
+code="$(req PUT "/api/files/${SHR_FILE}/share" tok_vendor_staff "$body" "$TMP_DIR/l2d_put.json")"
+expect_code "$code" 422 "changing to private with grantees"
+expect_json "$TMP_DIR/l2d_put.json" '{"detail":"grantees_not_allowed_for_private"}'
+echo "PASS [2]: outsider/clinic denied with identical 404 (5 cases), 401 for no/invalid token, share changes guarded, owner and grantee reads and scoped lists work, narrowing to private revokes grantees (also with a stale grant), private+grantees rejected."
 
 echo "=== [3] Layer 3 (notification): widening to anyone_with_link notifies the setter and the security officer ==="
 for who in tok_vendor_staff tok_vendor_security tok_clinic_staff tok_outsider; do
@@ -314,14 +372,18 @@ req GET /api/files/vf_seed_patient tok_outsider - "$TMP_DIR/l4_4" >/dev/null
 req GET /api/files/vf_seed_patient tok_clinic_staff - "$TMP_DIR/l4_5" >/dev/null
 req GET /api/files/vf_seed_patient - - "$TMP_DIR/l4_6" >/dev/null
 req GET "/api/files/vf_nope_${RUN_TAG}" tok_outsider - "$TMP_DIR/l4_7" >/dev/null
+# 送信元を偽装するヘッダを付けた匿名の取得（記録の client_addr は gateway が見た接続元のままであること）
+SPOOF_ADDR="203.0.113.77"
+curl -s -o "$TMP_DIR/l4_8" -m 5 -H "X-Forwarded-For: ${SPOOF_ADDR}" -H "X-Real-IP: ${SPOOF_ADDR}" \
+  -H "Forwarded: for=${SPOOF_ADDR}" "${BASE_URL}/s/lk_seedpatient0001" >/dev/null || true
 
 psql_q "SELECT coalesce(json_agg(t ORDER BY t.log_id)::text, '[]') FROM (SELECT log_id, actor_user_id, channel, file_id, decision, http_status, client_addr FROM access_logs WHERE log_id > ${mid_max_id}) t;" > "$TMP_DIR/l4_rows.json"
 psql_q "SELECT coalesce(json_agg(t)::text, '[]') FROM (SELECT * FROM access_logs WHERE log_id > ${start_max_id}) t;" > "$TMP_DIR/l4_all.json"
-python3 - "$TMP_DIR/l4_rows.json" "$TMP_DIR/l4_all.json" "$RUN_TAG" <<'PY'
+python3 - "$TMP_DIR/l4_rows.json" "$TMP_DIR/l4_all.json" "$RUN_TAG" "$SPOOF_ADDR" <<'PY'
 import json, pathlib, sys
 rows = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").strip() or "[]")
 raw_all = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8")
-tag = sys.argv[3]
+tag, spoof = sys.argv[3], sys.argv[4]
 expected = [
     (None, "link", "vf_seed_patient", "denied_forbidden", 404),
     (None, "link", "vf_seed_brochure", "allowed", 200),
@@ -330,16 +392,21 @@ expected = [
     (3, "api", "vf_seed_patient", "allowed", 200),
     (None, "api", "vf_seed_patient", "denied_unauthenticated", 401),
     (4, "api", None, "denied_not_found", 404),
+    (None, "link", "vf_seed_patient", "denied_forbidden", 404),
 ]
 actual = [(r["actor_user_id"], r["channel"], r["file_id"], r["decision"], r["http_status"]) for r in rows]
 if actual != expected:
     sys.exit(f"FAIL: access_logs mismatch\nexpected: {expected}\nactual:   {actual}")
 if any(not r.get("client_addr") for r in rows):
     sys.exit("FAIL: client_addr missing in access_logs")
-for secret in ("ヤマダ", "タロウ", "P-000101", f"CONF-{tag}", f"PUB-{tag}", f"NOTE-{tag}", "tok_", "lk_"):
+if any(spoof in str(r.get("client_addr")) for r in rows):
+    sys.exit(f"FAIL: spoofed X-Forwarded-For ({spoof}) was written to access_logs.client_addr")
+if rows[-1]["client_addr"] != rows[0]["client_addr"]:
+    sys.exit(f"FAIL: client_addr changed with forged headers ({rows[0]['client_addr']!r} -> {rows[-1]['client_addr']!r})")
+for secret in ("ヤマダ", "タロウ", "P-000101", f"CONF-{tag}", f"PUB-{tag}", f"NOTE-{tag}", f"SHR-{tag}", "tok_", "lk_"):
     if secret in raw_all:
         sys.exit(f"FAIL: sensitive value '{secret}' found in access_logs")
-print(f"PASS [4a]: {len(actual)} probe requests matched access_logs 1-to-1; no content, names, tokens or link IDs logged.")
+print(f"PASS [4a]: {len(actual)} probe requests matched access_logs 1-to-1; forged X-Forwarded-For did not change client_addr; no content, names, tokens or link IDs logged.")
 PY
 
 docker compose exec -T api python3 - <<'PY'
